@@ -1,73 +1,97 @@
-import datetime
+"""Minimal Harbor v2.0 API client for project robot accounts.
+
+Verified against the Harbor API spec (api/v2.0/swagger.yaml, /robots and
+/robots/{robot_id}) and the robot handler (src/server/v2.0/handler/robot.go).
+"""
+
+import math
+from datetime import datetime
+from http.cookiejar import DefaultCookiePolicy
+
 import requests
-import json
-import environ
-import logging as log
-import json
-from .MailerSendNewApiClientAPI import *
+from django.conf import settings
 
-env = environ.Env(DEBUG=(bool, False))
+# Pull-only access for a project robot. Resource and action names come from
+# src/common/rbac/const.go (project scope policies).
+PULL_ACCESS = [
+    {"resource": "repository", "action": "pull"},
+    {"resource": "repository", "action": "list"},
+    {"resource": "artifact", "action": "read"},
+    {"resource": "artifact", "action": "list"},
+    {"resource": "tag", "action": "list"},
+]
 
-harbor_endpoint = 'https://' + env('HARBOR_HOST') + '/api/v2.0'
-harbor_projects_path = '/projects/'+env('HARBOR_PROJECT_ID')
-harbor_project_path = '/project/'+env('HARBOR_PROJECT_ID')
-harbor_robots_path = harbor_projects_path + '/robots'
+SECONDS_PER_DAY = 86400
 
-def harbor_get(path):
-    return requests.get(
-            harbor_endpoint + path,
-            auth=(env('HARBOR_USERNAME'), env('HARBOR_PASSWORD')),
-            headers={'Accept':'application/json'})
 
-def harbor_post(path, data):
-    log.warning("UserName --> %s" % env('HARBOR_USERNAME'))
-    return requests.post(
-            harbor_endpoint + path,
-            data=data,
-            auth=(env('HARBOR_USERNAME'), env('HARBOR_PASSWORD')),
-            headers={'Accept':'application/json'})
+class HarborError(Exception):
+    def __init__(self, method, path, response):
+        self.status_code = response.status_code
+        super().__init__(f"{method} {path} returned {response.status_code}: {response.text[:300]}")
 
-def get_robot_accounts_for_project():
-    # [{'id': 1, 'name':'robot$account_name', 'disabled':False, ...},
-    #  {'id': 4, 'name':'robot$account_name_2', ...}]
-    return harbor_get(harbor_robots_path).json()
 
-def create_robot_account_for_project(account_name,email,customer_name):
-    account = harbor_post(
-            harbor_robots_path,
-            json.dumps({
-                'name':account_name,
-                'expires_at': int((datetime.datetime.now() + datetime.timedelta(days=30)).timestamp()),
-                'access': [
-                    {'resource':harbor_project_path+'/repository','action':'pull'},
-                    {'resource':harbor_project_path+'/helm-chart-version','action':'read'}
-                    ],
-                })
-            )
+class Harbor:
+    def __init__(self, url, username, password, timeout=30):
+        self.api = url.rstrip("/") + "/api/v2.0"
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.auth = (username, password)
+        self.session.headers["Accept"] = "application/json"
+        # Harbor answers basic-auth API calls with a session cookie. A request
+        # that sends it back is treated as a browser request and writes are
+        # rejected by the CSRF check, so never store cookies.
+        self.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 
-    account=account.json()
-    print(account)
-    send_email(account,email,customer_name)
-    log.warning(account)
-    return account
+    def _request(self, method, path, **kwargs):
+        response = self.session.request(method, self.api + path, timeout=self.timeout, **kwargs)
+        if not response.ok:
+            raise HarborError(method, path, response)
+        return response
 
-def customer_email_to_harbor_username(email):
-    username = email
-    for ch in ['@', '.', '+']:
-        if ch in username:
-            username = str.replace(username, ch, '_')
+    def create_robot(self, project, name, description, duration_days):
+        """Returns {"id", "name", "secret", "expires_at", ...}. The secret is only returned here."""
+        body = {
+            "name": name,
+            "description": description,
+            "level": "project",
+            "duration": duration_days,
+            "disable": False,
+            "permissions": [{"kind": "project", "namespace": project, "access": PULL_ACCESS}],
+        }
+        return self._request("POST", "/robots", json=body).json()
 
-    return username
+    def get_robot(self, robot_id):
+        return self._request("GET", f"/robots/{robot_id}").json()
 
-def create_harbor_user_from_customer(customer_email,strip_id,customer_name):
-    if not customer_email:
-        raise ValueError("Couldn't create a harbor user for customer %s - the record doesn't have the email set" % (strip_id))
-    return create_robot_account_for_project(customer_email_to_harbor_username(customer_email),customer_email,customer_name)
+    def update_robot(self, robot, disable, duration_days=None):
+        """`robot` is the object returned by get_robot.
 
-def provision_harbor_permissions_for_customer(customer):
-    # add permissions
-    return True
+        PUT replaces description, disable and permissions and rejects a changed
+        name or level, so the robot is sent back as Harbor returned it.
+        """
+        body = {
+            "name": robot["name"],
+            "description": robot.get("description", ""),
+            "level": robot["level"],
+            "duration": robot["duration"] if duration_days is None else duration_days,
+            "disable": disable,
+            "permissions": robot["permissions"],
+        }
+        self._request("PUT", f"/robots/{robot['id']}", json=body)
 
-def remove_product_access_for_customer(customer):
-    # remove product access
-    return True
+    def refresh_secret(self, robot_id):
+        """An empty body makes Harbor generate and return a new secret."""
+        return self._request("PATCH", f"/robots/{robot_id}", json={}).json()["secret"]
+
+
+def client():
+    return Harbor(settings.HARBOR_URL, settings.HARBOR_USERNAME, settings.HARBOR_PASSWORD)
+
+
+def duration_days(start_ts, paid_until_ts, grace_days):
+    """Harbor computes expires_at as robot creation time + duration days."""
+    return max(1, math.ceil((paid_until_ts - start_ts) / SECONDS_PER_DAY) + grace_days)
+
+
+def created_ts(robot):
+    return datetime.fromisoformat(robot["creation_time"]).timestamp()

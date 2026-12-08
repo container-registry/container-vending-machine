@@ -1,52 +1,54 @@
-from django.shortcuts import render
+import logging
+
+import stripe
+from django.conf import settings
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
-import json
-import environ
-import stripe
-env = environ.Env(DEBUG=(bool, False))
-from sync.models import Customer
-# def hello(request):
-#     #return HttpResponse(status=200)
-#     return HttpResponse('<h1>Hello i m in</h1>')
+from django.views.decorators.http import require_POST
 
-stripe.api_key = env('STRIPE_API_KEY')
+from .models import sync_subscription
 
-def handle_new_subscription(subscription):
-    customer = Customer.objects.get_or_create(
-            stripe_id=subscription['customer'])[0]
-    customer.ensure_email()
-    customer.create_harbor_user()
-    customer.save()
+log = logging.getLogger(__name__)
 
-def handle_deleted_subscription(deleted_subscription):
-    customer = Customer.objects.get(stripe_id=deleted_subscription['customer'])
-    # don't remove the repo or the user yet, clean it up after a grace period
-    customer.remove_product_access()
+SUBSCRIPTION_EVENTS = {
+    "customer.subscription.created",
+    "customer.subscription.updated",
+    "customer.subscription.deleted",
+}
+INVOICE_EVENTS = {
+    "invoice.paid",
+    "invoice.payment_failed",
+}
+
+
+def subscription_id(event_type, obj):
+    if event_type in SUBSCRIPTION_EVENTS:
+        return obj["id"]
+    if event_type in INVOICE_EVENTS:
+        # Webhook endpoints on API versions before 2025-03-31 send invoice.subscription.
+        details = (obj.get("parent") or {}).get("subscription_details") or {}
+        return details.get("subscription") or obj.get("subscription")
+    return None
+
 
 @csrf_exempt
-def webhook_handler(request):
-    payload = request.body
-    event = None
-
+@require_POST
+def stripe_webhook(request):
     try:
-        print("yes")
-        event = stripe.Event.construct_from(
-            json.loads(payload), stripe.api_key)
-    except ValueError as e:
+        event = stripe.Webhook.construct_event(
+            request.body,
+            request.headers.get("Stripe-Signature"),
+            settings.STRIPE_WEBHOOK_SECRET,
+        )
+    except (ValueError, stripe.SignatureVerificationError):
+        log.warning("Rejected webhook with invalid payload or signature")
         return HttpResponse(status=400)
 
-    if event.type == 'customer.subscription.created':
-        #new_subscription=handle_new_subscription()
-        print("Handle new subscription")
-        new_subscription = event.data.object
-        handle_new_subscription(new_subscription)
+    sub_id = subscription_id(event.type, event.data.object.to_dict())
+    if not sub_id:
+        return HttpResponse(status=200)
 
-    elif event.type == 'customer.subscription.deleted':
-        deleted_subscription = event.data.object
-        handle_deleted_subscription(deleted_subscription)
-
-    else:
-        print('Unhandled event type {}'.format(event.type))
-
+    log.info("Event %s %s for subscription %s", event.id, event.type, sub_id)
+    # An exception here returns 500 and Stripe retries the event with backoff.
+    sync_subscription(sub_id)
     return HttpResponse(status=200)
