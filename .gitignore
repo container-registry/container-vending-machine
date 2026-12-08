@@ -1,5 +1,7 @@
-__pycache__
+__pycache__/
 .python-version
+.venv/
+.idea/
 **/*.sqlite3
 **/.env
-build
+build/
